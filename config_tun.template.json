@@ -158,6 +158,14 @@
       },
       {
         "outboundTag": "direct",
+        "ip": [
+          "111.231.171.254",
+          "180.76.198.0/23",
+          "120.92.211.161"
+        ]
+      },
+      {
+        "outboundTag": "direct",
         "domain": [
           "geosite:private"
         ]
