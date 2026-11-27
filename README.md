@@ -666,6 +666,51 @@ host's per-uid rules apply to them (not just DNS: all their traffic). Attach
 them to `tun-gw-network` as in "Start a new container and attach it to the
 gateway" above.
 
+### Coexisting with Tailscale
+
+`tailscaled` in kernel/TUN mode (natively, or a `network_mode: host`
+container) keeps its peer routes in table 52, looked up at pref 5270 --
+*after* this script's redirect pairs. Left alone, an enabled user's traffic
+to a 100.x peer, and the replies of any service that user runs when it is
+reached over the tailnet, would go to the gateway instead of `tailscale0`.
+
+`TAILNET_BYPASS=1` (the default) adds four rules ahead of the redirect:
+
+```
+90:	from all fwmark 0x80000/0xff0000 lookup main
+91:	from all fwmark 0x80000/0xff0000 lookup default
+92:	from all fwmark 0x80000/0xff0000 unreachable
+93:	from all to 100.64.0.0/10 lookup 52
+```
+
+93 is the bypass itself. 90-92 repeat tailscaled's own 5210/5230/5250 rules
+so they still apply ahead of 93 and the redirect: tailscaled marks its own
+sockets (control, DERP, WireGuard), and those packets must never be routed
+into `tailscale0` -- a peer endpoint that is itself a CGNAT 100.x address
+would loop -- nor, in `enable all` mode, into the gateway. With tailscaled
+stopped nothing carries the mark and table 52 is empty, so all four rules
+fall through.
+
+Limits:
+
+- Userspace-networking tailscaled (`TS_USERSPACE=true`) has no
+  `tailscale0` or table 52; run by an enabled user, its traffic still goes
+  to the gateway. Use kernel mode.
+- `--dns` still hijacks MagicDNS (`100.100.100.100`) by default. Setting
+  `TAILNET_MAGICDNS=1` exempts it, but if tailscale's accept-dns also
+  points `/etc/resolv.conf` at 100.100.100.100, every query those users
+  make then goes through tailscaled, which forwards non-tailnet names
+  upstream itself, unproxied -- a DNS leak. Prefer `--accept-dns=false` and
+  tailnet IPs.
+- Don't use `--exit-node` or `--accept-routes` on a host running this
+  script: both put routes into table 52 that would take over traffic ahead
+  of the redirect.
+
+```bash
+ip route get <peer 100.x> uid <enabled user>   # -> dev tailscale0
+ip route get 1.1.1.1 uid <enabled user>        # -> via 10.90.0.2, unchanged
+```
+
 ### `http_proxy`/`https_proxy`/`all_proxy` take priority over this
 
 Those env vars work at the application layer: an app that reads them

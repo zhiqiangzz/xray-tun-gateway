@@ -32,3 +32,21 @@
 #HIJACK_DNS=0
 #DNS_TARGET=127.0.53.1
 #NFT_TABLE=xray_tun_gateway
+
+# Tailscale bypass (see README, "Coexisting with Tailscale"). With 1 (the
+# default), prefs TAILNET_PREF..+3 send the enabled users' traffic to the
+# tailnet (table 52) instead of the gateway, and keep tailscaled's own
+# fwmark'ed traffic out of both tailscale0 and the gateway. Harmless when
+# tailscaled isn't running. TAILNET_PREF..+3 must be below BASE_PREF and
+# unused by anything else:
+#   ip rule show | awk -F: '$1+0 >= 90 && $1+0 <= 93'
+#TAILNET_BYPASS=1
+#TAILNET_PREF=90
+#TAILNET_TABLE=52
+#TAILNET_CIDR=100.64.0.0/10
+#TAILNET_FWMARK=0x80000/0xff0000
+# With --dns: 1 = don't hijack queries to MagicDNS (TAILNET_DNS). Leaks
+# DNS if tailscale's accept-dns points resolv.conf at 100.100.100.100:
+# tailscaled forwards non-tailnet names upstream itself, unproxied.
+#TAILNET_MAGICDNS=0
+#TAILNET_DNS=100.100.100.100

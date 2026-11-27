@@ -26,6 +26,23 @@
 #
 #   table $TABLE (default 200): a single `default via $GW_IP` route, nothing else.
 #
+#   pref $TAILNET_PREF..+3 (default 90-93, only with TAILNET_BYPASS=1, the
+#   default) -- Tailscale bypass, ahead of the redirect pairs:
+#         pref P:   fwmark $TAILNET_FWMARK lookup main
+#         pref P+1: fwmark $TAILNET_FWMARK lookup default
+#         pref P+2: fwmark $TAILNET_FWMARK unreachable
+#         pref P+3: to $TAILNET_CIDR lookup $TAILNET_TABLE
+#       tailscaled (kernel/TUN mode) keeps its 100.x peer routes in table 52
+#       at pref 5270 -- long after the redirect pairs, so without P+3 the
+#       enabled users' tailnet traffic (including the replies of services
+#       they run, reached over the tailnet) would be sent into the gateway.
+#       P..P+2 copy tailscaled's own 5210/5230/5250 rules: its own (marked)
+#       traffic must never be routed into tailscale0 -- P+3 would otherwise
+#       loop it whenever a peer endpoint is itself a CGNAT 100.x address --
+#       and in "all" mode must not be redirected into the gateway either.
+#       With tailscaled not running nothing carries the mark and table 52 is
+#       empty, so all four rules fall through.
+#
 #   Optional DNS-leak protection (--dns, or HIJACK_DNS=1), nft table
 #   `inet $NFT_TABLE`:
 #       nat/output: the same users' DNS queries (udp+tcp dport 53, to ANY
@@ -72,6 +89,13 @@ DEFAULT_GW_IP=10.90.0.2
 HIJACK_DNS=0
 DNS_TARGET=127.0.53.1
 NFT_TABLE=xray_tun_gateway
+TAILNET_BYPASS=1
+TAILNET_PREF=90
+TAILNET_TABLE=52
+TAILNET_CIDR=100.64.0.0/10
+TAILNET_FWMARK=0x80000/0xff0000
+TAILNET_MAGICDNS=0
+TAILNET_DNS=100.100.100.100
 
 log() { printf '\033[1;34m==>\033[0m %s\n' "$*"; }
 err() { printf '\033[1;31m!!\033[0m %s\n' "$*" >&2; }
@@ -86,6 +110,13 @@ fi
 if [ "$BASE_PREF" -ge "$MAX_PREF" ]; then
   err "$CONFIG_FILE: BASE_PREF ($BASE_PREF) must be less than MAX_PREF ($MAX_PREF)"
   exit 1
+fi
+if [ "$TAILNET_BYPASS" = 1 ]; then
+  if [ "$((TAILNET_PREF + 3))" -ge "$BASE_PREF" ] ||
+     { [ "$LOOP_FIX_PREF" -ge "$TAILNET_PREF" ] && [ "$LOOP_FIX_PREF" -le "$((TAILNET_PREF + 3))" ]; }; then
+    err "$CONFIG_FILE: TAILNET_PREF..+3 ($TAILNET_PREF-$((TAILNET_PREF + 3))) must be below BASE_PREF ($BASE_PREF) and must not include LOOP_FIX_PREF ($LOOP_FIX_PREF)"
+    exit 1
+  fi
 fi
 
 usage() {
@@ -135,7 +166,8 @@ _clear() {
     rest="${line#*:}"
     rest="${rest#$'\t'}"
     if [ "$pref" != "$LOOP_FIX_PREF" ]; then
-      { [ "$pref" -ge "$BASE_PREF" ] && [ "$pref" -le "$MAX_PREF" ]; } 2>/dev/null || continue
+      { { [ "$pref" -ge "$BASE_PREF" ] && [ "$pref" -le "$MAX_PREF" ]; } ||
+        { [ "$pref" -ge "$TAILNET_PREF" ] && [ "$pref" -le "$((TAILNET_PREF + 3))" ]; }; } 2>/dev/null || continue
     fi
     # shellcheck disable=SC2086
     ip rule del pref "$pref" $rest 2>/dev/null || true
@@ -149,6 +181,12 @@ _clear() {
 _apply_common() {
   ip route add default via "$GW_IP" table "$TABLE"
   ip rule add pref "$LOOP_FIX_PREF" from "$GW_IP" lookup main
+  if [ "$TAILNET_BYPASS" = 1 ]; then
+    ip rule add pref "$TAILNET_PREF" fwmark "$TAILNET_FWMARK" lookup main
+    ip rule add pref "$((TAILNET_PREF + 1))" fwmark "$TAILNET_FWMARK" lookup default
+    ip rule add pref "$((TAILNET_PREF + 2))" fwmark "$TAILNET_FWMARK" unreachable
+    ip rule add pref "$((TAILNET_PREF + 3))" to "$TAILNET_CIDR" lookup "$TAILNET_TABLE"
+  fi
 }
 
 _apply_all() {
@@ -195,7 +233,7 @@ _apply() {
 #     already redirected before they reach it, so its upstream traffic is
 #     left alone rather than hijacked a second time.
 _apply_dns() {
-  local who="$1" match resolved_uid excl=""
+  local who="$1" match resolved_uid excl="" ts_excl=""
   if ! command -v nft >/dev/null 2>&1; then
     err "--dns needs nft (apt install nftables)"
     exit 1
@@ -208,11 +246,19 @@ _apply_dns() {
   else
     match="meta skuid { $who }"
   fi
+  # Opt-in MagicDNS exemption. Off by default: tailscaled answers
+  # non-tailnet names by forwarding them upstream itself, as root and
+  # unproxied -- so with tailscale's accept-dns pointing resolv.conf at
+  # 100.100.100.100, exempting it would leak ALL of these users' DNS.
+  if [ "$TAILNET_BYPASS" = 1 ] && [ "$TAILNET_MAGICDNS" = 1 ]; then
+    ts_excl="ip daddr $TAILNET_DNS return"
+  fi
   nft -f - <<EOF
 table inet $NFT_TABLE {
   chain dns_redirect {
     type nat hook output priority -100; policy accept;
     ip daddr { $GW_IP, $DNS_TARGET } return
+    $ts_excl
     $excl
     $match udp dport 53 dnat ip to $DNS_TARGET:53
     $match tcp dport 53 dnat ip to $DNS_TARGET:53
@@ -332,9 +378,9 @@ cmd_reapply() {
 }
 
 cmd_status() {
-  echo "=== rules managed by this script (pref $LOOP_FIX_PREF, $BASE_PREF-$MAX_PREF) ==="
-  ip rule show | awk -F: -v lo="$LOOP_FIX_PREF" -v b="$BASE_PREF" -v m="$MAX_PREF" \
-    '{p=$1+0} p==lo || (p>=b && p<=m)'
+  echo "=== rules managed by this script (pref $LOOP_FIX_PREF, $TAILNET_PREF-$((TAILNET_PREF + 3)), $BASE_PREF-$MAX_PREF) ==="
+  ip rule show | awk -F: -v lo="$LOOP_FIX_PREF" -v ts="$TAILNET_PREF" -v b="$BASE_PREF" -v m="$MAX_PREF" \
+    '{p=$1+0} p==lo || (p>=ts && p<=ts+3) || (p>=b && p<=m)'
   echo
   echo "=== table $TABLE ==="
   ip route show table "$TABLE" 2>/dev/null || echo "(empty)"
